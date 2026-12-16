@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+vendor/
+output/
+.medfig-cache/
+examples/demo_data/
