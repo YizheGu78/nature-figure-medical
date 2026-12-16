@@ -17,7 +17,7 @@ class TestMedical(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); (root/'v.csv').write_text('name,value\nA,0.2\nB,0.4\n')
             p=root/'f.json'; p.write_text(json.dumps({'claim':'synthetic','journal':'test','size_mm':[90,70],'dpi':300,'grid':[1,1],'panels':[{'id':'a','role':'test','type':'bar','cell':[0,0,1,1],'source':'v.csv','x':'name','y':'value','statistics':{'test':'none'}}]}))
-            status=m.render(p,root/'out'); self.assertIn(status['status'],{'BLOCKED','FAIL','REVIEW_REQUIRED'}); self.assertTrue(status['human_review_required']); self.assertTrue((root/'out/figure.pdf').is_file()); self.assertTrue((root/'out/figure.svg').is_file())
+            status=m.render(p,root/'out'); self.assertEqual(status['status'],'REVIEW_REQUIRED' if all((m.VENDOR/name).is_file() for name in ['validate_figure.py','audit_pdf_text.py','audit_figure_collisions.py','audit_panel_alignment.py']) else 'BLOCKED'); self.assertTrue(status['human_review_required']); self.assertTrue((root/'out/figure.pdf').is_file()); self.assertTrue((root/'out/figure.svg').is_file())
             if not m.VENDOR.exists(): self.assertEqual(status['status'],'BLOCKED')
     def test_invalid_scale(self):
         with self.assertRaises(ValueError): m.num('nan')

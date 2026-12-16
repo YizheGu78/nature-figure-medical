@@ -7,6 +7,8 @@ Independent, Python-first Codex Skill for biomedical figures and reproducible mu
 Python 3.10+ recommended. Clone/extract this entire folder, then from its root:
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
 python -m pip install -r requirements.txt
 python scripts/bootstrap.py
 python -m unittest discover -s tests -v
@@ -14,7 +16,7 @@ python -m unittest discover -s tests -v
 
 The bootstrap downloads only named upstream scripts/references, never your research data; for an offline pinned upstream checkout use `python scripts/bootstrap.py --upstream-checkout /path/to/nature-skills`. No original upstream scripts are bundled in this ZIP; the installer must complete to enable the original audits. A missing audit explicitly blocks automated approval. You can render drafts offline.
 
-Copy the complete folder (including downloaded vendor files) into the Codex skills directory, e.g. on Linux/macOS `~/.agents/skills/nature-figure-medical/`, or the user skill directory configured for your Codex installation. Restart/reload skills if needed. Invoke `$nature-figure-medical` and identify only the relevant project data. The Python interpreter used by Codex must have the dependencies installed. On Windows, use the corresponding user directory and Python command. No API key needed.
+Copy the complete folder (including downloaded vendor files) into the Codex skills directory, e.g. on Linux/macOS `~/.agents/skills/nature-figure-medical/`, or the user skill directory configured for your Codex installation. Restart/reload skills if needed. Invoke `$nature-figure-medical` and identify only the relevant project data. The Python interpreter used by Codex must have the dependencies installed. A Skill link does not activate the virtual environment: use this project's `.venv/bin/python` explicitly when the default Python lacks packages (Windows: `.venv\Scripts\python.exe`). On Windows, use the corresponding user directory and Python command. No API key needed.
 
 ## Demo / 使用
 
@@ -26,6 +28,14 @@ python scripts/medical.py schematic examples/schematic.json --out output/schemat
 ```
 
 The demo contains synthetic non-medical placeholder images and illustrative numbers, **not experimental evidence**. Without vendor resources render/schematic exit 2 with status BLOCKED; the draft outputs remain available. On a completed installation, resolve all reported failures and inspect any warnings. `output/demo/figure.pdf`, SVG, TIFF, PNG, preview and full provenance/QA JSON are exported. The final visual and scientific review is mandatory. Source data, local paths and outputs may be confidential; do not commit them to a public repo.
+
+### QA integration
+
+The generated SVG omits Matplotlib's legacy DOCTYPE so the upstream SVG safety audit can parse it. `scripts/audit_svg_compat.py` supplies the missing `math` import to the pinned upstream audit at runtime; downloaded vendor files and their verified hashes remain unchanged. The adapter still rejects DTDs/entities in untrusted SVG. Schematics also run PDF font and strict collision checks.
+
+Low-resolution previews are exported separately from submission files. PNG/TIFF exports are checked for actual DPI and pixel dimensions. Source preflight can warn about dynamic DPI/width because these come from JSON; review the requested dimensions and actual exports rather than treating source analysis as proof of output geometry.
+
+`alignment.json` now contains measured `layout` geometry and the exported `pdf_sha256`. The dispatcher recalculates alignment at 1.5 pt, checks panel labels, and verifies the PDF hash and canvas dimensions. Status-only reports and old wrappers are blocked; rerender to regenerate them. Every render, schematic, or audit invalidates previous QA before reading inputs; exceptions write ERROR, and interrupted runs remain BLOCKED.
 
 ### Token-saving design / 节省 Token 的方式
 
@@ -44,6 +54,6 @@ The demo contains synthetic non-medical placeholder images and illustrative numb
 | Bar/dot/line/scatter/heatmap; mixed figures | Native survival/volcano/ROC/paired statistical engines; use supplied verified data or custom source |
 | Forward editable schematic | Automated anatomical illustration, arbitrary edge routing and feedback loops |
 | Local image cache, compact QA dispatcher | Incremental QA cache, automatic layout repair, quantitative token benchmarking |
-| Pinned upstream QA integration | Full integration must be tested after bootstrap; no claim of quality parity or specific token savings |
+| Pinned upstream QA integration | Built-in mixed and schematic demos tested; real biomedical cases and token savings still need validation |
 
 See `references/spec.md`. Compare original and new workflows on the same real figures with identical dimensions/data, report total input/cached input/output tokens, tool calls, render attempts and QA/human outcomes. Do not substitute reduced preview resolution for required scientific review. No patient data should be uploaded to a remote image model or public repository.

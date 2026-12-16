@@ -19,3 +19,10 @@ Use JSON, UTF-8. All input paths are relative to the spec file (absolute paths a
 ## QA
 
 Inspect `qa.json`, `provenance.json` and `alignment.json`. All logs are stored locally. `BLOCKED` means an audit was not run or not verifiable; `FAIL` requires repair; `REVIEW_REQUIRED` means automated gates succeeded but manual scientific/visual review is still required. Use upstream QA contract for final review. Duplicate flags are candidates only; exact reuse may be legitimate but must be justified. Inspect the final output at intended physical size plus relevant high-resolution details. A contact sheet is never adequate for pathology interpretation. Do not claim submission-ready status until actual journal-specific requirements and human review have been fulfilled.
+
+
+### Custom alignment reports
+
+For `medical.py audit`, provide a JSON object with the full backend-measured `layout` manifest (including `schema_version`, figure dimensions in points, panels, comparison groups and any reasoned exemptions) and `pdf_sha256` for the final exported PDF. The built-in renderer writes this automatically. For a custom Matplotlib source, measure with upstream `matplotlib_layout_manifest(fig, ...)` after the final draw, export the PDF without changing layout or cropping its canvas, then record its SHA-256. A single-panel exemption also needs its measured one-panel layout. Re-exporting the PDF requires rebinding the current measured report. The hash detects mismatched files; it does not prove that user-supplied geometry was measured honestly.
+
+Stored verdicts, counts and tolerances are not trusted: the dispatcher reruns the geometry checks at 1.5 pt with panel labels required and checks the canvas against the PDF. Legacy status-only reports must be regenerated. Missing/invalid reports remain BLOCKED, misaligned geometry is FAIL, and malformed inputs or failed execution replace previous QA with ERROR. Old draft files may remain after a failure; always consult the latest qa.json before using them.

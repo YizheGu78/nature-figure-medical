@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse, csv, hashlib, json, math, os, re, subprocess, sys
 from pathlib import Path
 from collections import defaultdict
+from contextlib import contextmanager
+from preview import save_preview
 import matplotlib as mpl
 mpl.use('Agg')
 import matplotlib.pyplot as plt
@@ -135,7 +137,7 @@ def plot_panel(ax,p,base,records):
         if err is not None: require(all(v>=0 for v in err),'Negative uncertainty')
         if t=='bar': ax.bar(pos,vals,yerr=err,color=colors,width=.65,capsize=2)
         else: ax.errorbar(pos,vals,yerr=err,fmt='o',color=PALETTE[0],capsize=2)
-        ax.set_xticks(pos,labels,rotation=p.get('rotation',0),ha='right' if p.get('rotation',0) else 'center')
+        ax.set_xticks(pos,labels,rotation=p.get('rotation',0),rotation_mode='anchor',ha='right' if p.get('rotation',0) else 'center')
     elif t in {'line','scatter'}:
         grouped=defaultdict(list)
         for r in data: grouped[r[p['group']] if p.get('group') else ''].append((num(r[x]),num(r[y])))
@@ -148,7 +150,7 @@ def plot_panel(ax,p,base,records):
         for r in data:
             i,j=ylabels.index(r[y]),xlabels.index(r[x]); require(np.isnan(mat[i,j]),'Duplicate heatmap cell'); mat[i,j]=num(r[p.get('value','value')])
         require(np.isfinite(mat).all(),'Missing heatmap cell'); im=ax.imshow(mat,aspect='auto',cmap=p.get('cmap','viridis'),interpolation='none')
-        ax.set_xticks(range(len(xlabels)),xlabels,rotation=45,ha='right'); ax.set_yticks(range(len(ylabels)),ylabels)
+        ax.set_xticks(range(len(xlabels)),xlabels,rotation=45,rotation_mode='anchor',ha='right'); ax.set_yticks(range(len(ylabels)),ylabels)
         # Color scale is an inset, not a comparable plot panel.
         cax=ax.inset_axes([1.04,0,.045,1]); ax.figure.colorbar(im,cax=cax,label=p.get('color_label',''))
     else: raise ValueError('Unsupported panel type: '+t)
@@ -161,7 +163,8 @@ def upstream(name,args,logs):
     script=VENDOR/name
     if not script.exists(): return {'status':'BLOCKED','reason':'Run scripts/bootstrap.py'}
     try:
-        p=subprocess.run([sys.executable,str(script),*map(str,args)],capture_output=True,text=True,timeout=120)
+        runner=ROOT/'scripts'/'audit_svg_compat.py' if name=='audit_svg_schematic.py' else script
+        p=subprocess.run([sys.executable,str(runner),*map(str,args)],capture_output=True,text=True,timeout=120)
         (logs/(name+'.log')).write_text(p.stdout+'\n'+p.stderr,encoding='utf-8'); return {'status':{0:'PASS',1:'FAIL',2:'BLOCKED'}.get(p.returncode,'BLOCKED'),'exit':p.returncode,'log':str(logs/(name+'.log'))}
     except (OSError,subprocess.TimeoutExpired) as e: return {'status':'BLOCKED','reason':str(e)}
 
@@ -179,69 +182,122 @@ def local_pdf(pdf):
 
 
 def audit(pdf,source,alignment,out):
-    out.mkdir(parents=True,exist_ok=True); logs=out/'qa-logs'; logs.mkdir(exist_ok=True)
-    checks={'local_font':local_pdf(pdf),'upstream_source':upstream('validate_figure.py',[source,'--json'],logs),'upstream_font':upstream('audit_pdf_text.py',[pdf,'--json'],logs),'upstream_collision':upstream('audit_figure_collisions.py',[pdf,'--strict','--json'],logs)}
-    if alignment and alignment.is_file():
-        ar=json.loads(alignment.read_text()); state=ar.get('status','BLOCKED')
-        if 'layout' in ar and (VENDOR/'audit_panel_alignment.py').is_file():
-            sys.path.insert(0,str(VENDOR))
-            from audit_panel_alignment import exit_code
-            state={0:'PASS',1:'FAIL',2:'BLOCKED'}.get(exit_code(ar,strict=True),'BLOCKED')
-        if alignment.stat().st_mtime < pdf.stat().st_mtime-300: state='BLOCKED'
-        checks['alignment']={'status':state,'report':str(alignment)}
-    else: checks['alignment']={'status':'BLOCKED','reason':'No current rendered alignment report'}
-    status='FAIL' if any(x['status']=='FAIL' for x in checks.values()) else 'BLOCKED' if any(x['status'] not in {'PASS','NOT_APPLICABLE'} for x in checks.values()) else 'REVIEW_REQUIRED'
-    result={'status':status,'checks':checks,'pdf_sha256':digest(pdf),'source_sha256':digest(source),'human_review_required':True}
-    write_json(out/'qa.json',result); return result
+    with qa_run(out):
+        out.mkdir(parents=True,exist_ok=True); logs=out/'qa-logs'; logs.mkdir(exist_ok=True)
+        checks={'local_font':local_pdf(pdf),'upstream_source':upstream('validate_figure.py',[source,'--json'],logs),'upstream_font':upstream('audit_pdf_text.py',[pdf,'--json'],logs),'upstream_collision':upstream('audit_figure_collisions.py',[pdf,'--strict','--json'],logs)}
+        checks['alignment']=audit_alignment(pdf,alignment)
+        status=qa_status(checks)
+        result={'status':status,'checks':checks,'pdf_sha256':digest(pdf),'source_sha256':digest(source),'human_review_required':True}
+        write_json(out/'qa.json',result); return result
+
+
+def qa_status(checks):
+    return 'FAIL' if any(x['status']=='FAIL' for x in checks.values()) else 'BLOCKED' if any(x['status'] not in {'PASS','NOT_APPLICABLE'} for x in checks.values()) else 'REVIEW_REQUIRED'
+
+
+@contextmanager
+def qa_run(out):
+    out.mkdir(parents=True,exist_ok=True)
+    write_json(out/'qa.json',{'status':'BLOCKED','reason':'Run in progress or interrupted; previous approval invalid','human_review_required':True})
+    try:
+        yield
+    except Exception as exc:
+        write_json(out/'qa.json',{'status':'ERROR','reason':str(exc),'human_review_required':True})
+        raise
+
+
+def audit_alignment(pdf,alignment):
+    try:
+        require(alignment is not None,'No current rendered alignment report')
+        ar=json.loads(alignment.read_text())
+        require(isinstance(ar,dict) and ar.get('pdf_sha256')==digest(pdf),'Alignment report does not match current PDF')
+        require(isinstance(ar.get('layout'),dict),'No measured alignment layout')
+        require((VENDOR/'audit_panel_alignment.py').is_file(),'Run scripts/bootstrap.py')
+        sys.path.insert(0,str(VENDOR))
+        from audit_panel_alignment import audit_layout_manifest, exit_code
+        report=audit_layout_manifest(ar['layout'],tolerance_pt=1.5,gutter_tolerance_pt=1.5,require_panel_labels=True)
+        state={0:'PASS',1:'FAIL',2:'BLOCKED'}[exit_code(report,strict=True)]
+        if report.get('verdict')=='NOT APPLICABLE': state='NOT_APPLICABLE'
+        if state in {'PASS','NOT_APPLICABLE'}:
+            import fitz
+            with fitz.open(pdf) as doc:
+                require(len(doc)==1,'Expected a single-page figure PDF')
+                size=ar['layout']['figure']
+                require(abs(doc[0].rect.width-size['width_pt'])<0.1 and abs(doc[0].rect.height-size['height_pt'])<0.1,'Alignment canvas differs from PDF')
+        return {'status':state,'report':str(alignment),'verdict':report['verdict'],'summary':report['summary']}
+    except (ValueError,KeyError,TypeError,OSError,AttributeError) as exc:
+        return {'status':'BLOCKED','reason':str(exc)}
 
 
 def export(fig,out,dpi):
-    fig.savefig(out/'figure.pdf',dpi=dpi); fig.savefig(out/'figure.svg',dpi=dpi); fig.savefig(out/'figure.tiff',dpi=dpi,pil_kwargs={'compression':'tiff_lzw'}); fig.savefig(out/'figure.png',dpi=dpi); fig.savefig(out/'preview.png',dpi=140)
+    require(dpi>=300,'DPI must be >=300')
+    fig.savefig(out/'figure.pdf',dpi=dpi); fig.savefig(out/'figure.svg',dpi=dpi)
+    # Only our generated SVG is normalized; untrusted SVG DTDs remain rejected.
+    svg=out/'figure.svg'
+    svg.write_text(re.sub(r'<!DOCTYPE[^>]*>\s*','',svg.read_text(encoding='utf-8'),count=1),encoding='utf-8')
+    fig.savefig(out/'figure.tiff',dpi=dpi,pil_kwargs={'compression':'tiff_lzw'}); fig.savefig(out/'figure.png',dpi=dpi)
+    for suffix in ['png','tiff']:
+        with Image.open(out/('figure.'+suffix)) as im:
+            require(min(im.info.get('dpi',(0,0)))>=299.9,'Exported raster DPI below 300')
+            expected=fig.get_size_inches()*dpi
+            require(all(abs(actual-wanted)<=1 for actual,wanted in zip(im.size,expected)),'Exported raster dimensions differ from requested size')
+    save_preview(fig,out/'preview.png')
 
 
 def render(spec_path,out):
-    spec=json.loads(spec_path.read_text(encoding='utf-8')); base=spec_path.parent; out.mkdir(parents=True,exist_ok=True)
-    write_json(out/'qa.json',{'status':'BLOCKED','reason':'Render in progress or interrupted; previous approval invalid'})
-    require(spec.get('claim') and spec.get('journal'),'Claim and target journal/profile required'); panels=spec['panels']; require(len(panels)>0,'Empty figure')
-    width,height=map(num,spec.get('size_mm',[183,130])); require(width>0 and height>0,'Invalid size'); dpi=int(spec.get('dpi',600)); require(dpi>=300,'DPI must be >=300')
-    nr,nc=map(int,spec['grid']); require(nr>0 and nc>0,'Invalid grid'); used=set(); ids=set(); records=[]; sources=[]; notes=[]; axes=[]
-    fig=plt.figure(figsize=(width/25.4,height/25.4)); gs=fig.add_gridspec(nr,nc,left=.11,right=.89,top=.9,bottom=.12,wspace=spec.get('wspace',.55),hspace=spec.get('hspace',.6))
-    try:
-        for p in panels:
-            ident=p['id']; require(re.fullmatch('[a-z]+',ident) and ident not in ids,'Unique lowercase panel id required'); ids.add(ident); require(p.get('role'),'Panel evidence role required')
-            r,c,rs,cs=map(int,p['cell']); require(0<=r<nr and 0<=c<nc and rs>0 and cs>0 and r+rs<=nr and c+cs<=nc,'Invalid cell'); cells={(i,j) for i in range(r,r+rs) for j in range(c,c+cs)}; require(not used&cells,'Overlapping grid cells'); used|=cells
-            ax=fig.add_subplot(gs[r:r+rs,c:c+cs]); ax.set_gid(ident); axes.append(ax)
-            if p['type']=='image_grid': image_panel(ax,p,base,out/'.medfig-cache',records,notes)
-            else: plot_panel(ax,p,base,sources)
-            ax.text(0,1,ident,transform=ax.transAxes+ScaledTranslation(-9/72,5/72,fig.dpi_scale_trans),fontsize=8,fontweight='bold',ha='left',va='bottom')
-        fig.canvas.draw(); alignment=out/'alignment.json'
-        if len(axes)==1: write_json(alignment,{'status':'NOT_APPLICABLE','reason':'single panel'})
-        elif (VENDOR/'audit_panel_alignment.py').is_file():
-            sys.path.insert(0,str(VENDOR))
-            from audit_panel_alignment import require_matplotlib_panel_alignment
-            try:
-                require_matplotlib_panel_alignment(fig,axes=axes,panel_ids=[a.get_gid() for a in axes],json_out=out/'upstream-alignment.json',tolerance_pt=1.5,gutter_tolerance_pt=1.5,strict=True,exemptions=spec.get('alignment_exemptions',[]))
-                write_json(alignment,{'status':'PASS','details':'upstream-alignment.json'})
-            except Exception as e: write_json(alignment,{'status':'FAIL','reason':str(e)}); notes.append('Alignment failed; draft only')
-        else: write_json(alignment,{'status':'BLOCKED','reason':'Install pinned upstream alignment auditor'})
-        export(fig,out,dpi)
-    finally: plt.close(fig)
-    dups=duplicates(records); write_json(out/'provenance.json',{'spec_sha256':digest(spec_path),'images':records,'quantitative_sources':sources,'duplicate_candidates':dups,'notes':notes,'claim':spec['claim'],'journal':spec['journal'],'panel_roles':{p['id']:p['role'] for p in panels},'statistics':{p['id']:p.get('statistics') for p in panels if p['type']!='image_grid'}})
-    q=audit(out/'figure.pdf',Path(__file__),alignment,out); q['spec_sha256']=digest(spec_path); write_json(out/'qa.json',q); return {'status':q['status'],'output':str(out),'warnings':len(notes)+len(dups),'cache_hits':sum(x['cache_hit'] for x in records),'human_review_required':True}
+    with qa_run(out):
+        spec=json.loads(spec_path.read_text(encoding='utf-8')); base=spec_path.parent
+        require(spec.get('claim') and spec.get('journal'),'Claim and target journal/profile required'); panels=spec['panels']; require(len(panels)>0,'Empty figure')
+        width,height=map(num,spec.get('size_mm',[183,130])); require(width>0 and height>0,'Invalid size'); dpi=int(spec.get('dpi',600)); require(dpi>=300,'DPI must be >=300')
+        nr,nc=map(int,spec['grid']); require(nr>0 and nc>0,'Invalid grid'); used=set(); ids=set(); records=[]; sources=[]; notes=[]; axes=[]
+        fig=plt.figure(figsize=(width/25.4,height/25.4)); gs=fig.add_gridspec(nr,nc,left=.11,right=.89,top=.9,bottom=.12,wspace=spec.get('wspace',.55),hspace=spec.get('hspace',.6))
+        try:
+            for p in panels:
+                ident=p['id']; require(re.fullmatch('[a-z]+',ident) and ident not in ids,'Unique lowercase panel id required'); ids.add(ident); require(p.get('role'),'Panel evidence role required')
+                r,c,rs,cs=map(int,p['cell']); require(0<=r<nr and 0<=c<nc and rs>0 and cs>0 and r+rs<=nr and c+cs<=nc,'Invalid cell'); cells={(i,j) for i in range(r,r+rs) for j in range(c,c+cs)}; require(not used&cells,'Overlapping grid cells'); used|=cells
+                ax=fig.add_subplot(gs[r:r+rs,c:c+cs]); ax.set_gid(ident); axes.append(ax)
+                if p['type']=='image_grid': image_panel(ax,p,base,out/'.medfig-cache',records,notes)
+                else: plot_panel(ax,p,base,sources)
+                ax.text(0,1,ident,transform=ax.transAxes+ScaledTranslation(-9/72,5/72,fig.dpi_scale_trans),fontsize=8,fontweight='bold',ha='left',va='bottom')
+            fig.canvas.draw(); alignment=out/'alignment.json'
+            alignment.unlink(missing_ok=True)
+            if (VENDOR/'audit_panel_alignment.py').is_file():
+                sys.path.insert(0,str(VENDOR))
+                from audit_panel_alignment import require_matplotlib_panel_alignment, matplotlib_layout_manifest, PanelAlignmentError
+                try:
+                    require_matplotlib_panel_alignment(fig,axes=axes,panel_ids=[a.get_gid() for a in axes],json_out=alignment,tolerance_pt=1.5,gutter_tolerance_pt=1.5,require_panel_labels=True,strict=True,exemptions=spec.get('alignment_exemptions',[]))
+                except PanelAlignmentError:
+                    notes.append('Alignment failed; draft only')
+                report=json.loads(alignment.read_text())
+                if 'layout' not in report:
+                    report['layout']=matplotlib_layout_manifest(fig,axes=axes,panel_ids=[a.get_gid() for a in axes],exemptions=spec.get('alignment_exemptions',[]))
+            else: report={'status':'BLOCKED','reason':'Install pinned upstream alignment auditor'}
+            export(fig,out,dpi)
+            report['pdf_sha256']=digest(out/'figure.pdf'); write_json(alignment,report)
+        finally: plt.close(fig)
+        dups=duplicates(records); write_json(out/'provenance.json',{'spec_sha256':digest(spec_path),'images':records,'quantitative_sources':sources,'duplicate_candidates':dups,'notes':notes,'claim':spec['claim'],'journal':spec['journal'],'panel_roles':{p['id']:p['role'] for p in panels},'statistics':{p['id']:p.get('statistics') for p in panels if p['type']!='image_grid'}})
+        q=audit(out/'figure.pdf',Path(__file__),alignment,out); q['spec_sha256']=digest(spec_path); write_json(out/'qa.json',q); return {'status':q['status'],'output':str(out),'warnings':len(notes)+len(dups),'cache_hits':sum(x['cache_hit'] for x in records),'human_review_required':True}
 
 
 def schematic(spec_path,out):
-    s=json.loads(spec_path.read_text()); out.mkdir(parents=True,exist_ok=True); nodes=s['nodes']; require(nodes,'No nodes'); require(s.get('claim'),'Claim required'); ids={n['id'] for n in nodes}; require(len(ids)==len(nodes),'Duplicate node ids'); groups=defaultdict(list)
-    for n in nodes: groups[int(n['column'])].append(n)
-    cols=sorted(groups); require(cols==list(range(len(cols))),'Use consecutive zero-based columns'); width,height=s.get('size_mm',[183,100]); fig,ax=plt.subplots(figsize=(width/25.4,height/25.4)); ax.set(xlim=(0,1),ylim=(0,1)); ax.axis('off'); positions={}; bw=.68/len(cols); bh=min(.16,.68/max(map(len,groups.values())))
-    for c,ns in groups.items():
-        for j,n in enumerate(ns):
-            x=(c+.5)/len(cols); y=1-(j+1)/(len(ns)+1); positions[n['id']]=(x,y)
-            ax.add_patch(FancyBboxPatch((x-bw/2,y-bh/2),bw,bh,boxstyle='round,pad=0.008',facecolor='#E8F0F5' if n.get('role')!='innovation' else '#F7E5D2',edgecolor=PALETTE[0],lw=.8)); ax.text(x,y,n['label'],ha='center',va='center',fontsize=7,wrap=True)
-    for a,b in s['edges']:
-        require(a in ids and b in ids and a!=b,'Invalid edge'); x,y=positions[a]; X,Y=positions[b]; require(X>x,'Template supports forward edges only; use custom SVG for feedback loops'); ax.add_patch(FancyArrowPatch((x+bw/2,y),(X-bw/2,Y),arrowstyle='-|>',mutation_scale=8,lw=.8,color='#555555'))
-    fig.canvas.draw(); renderer=fig.canvas.get_renderer(); require(all(t.get_window_extent(renderer).width<=bw*ax.get_window_extent(renderer).width for t in ax.texts),'Node label too long; insert line breaks or widen figure')
-    export(fig,out,int(s.get('dpi',600))); plt.close(fig); logs=out/'qa-logs'; logs.mkdir(exist_ok=True); check=upstream('audit_svg_schematic.py',[out/'figure.svg','--json'],logs); result={'status':'REVIEW_REQUIRED' if check['status']=='PASS' else check['status'],'upstream_svg':check,'human_review_required':True}; write_json(out/'qa.json',result); return result
+    with qa_run(out):
+        s=json.loads(spec_path.read_text()); out.mkdir(parents=True,exist_ok=True); nodes=s['nodes']; require(nodes,'No nodes'); require(s.get('claim'),'Claim required'); ids={n['id'] for n in nodes}; require(len(ids)==len(nodes),'Duplicate node ids'); groups=defaultdict(list)
+        for n in nodes: groups[int(n['column'])].append(n)
+        cols=sorted(groups); require(cols==list(range(len(cols))),'Use consecutive zero-based columns'); width,height=s.get('size_mm',[183,100]); fig,ax=plt.subplots(figsize=(width/25.4,height/25.4)); ax.set(xlim=(0,1),ylim=(0,1)); ax.axis('off'); positions={}; bw=.68/len(cols); bh=min(.16,.68/max(map(len,groups.values())))
+        try:
+            for c,ns in groups.items():
+                for j,n in enumerate(ns):
+                    x=(c+.5)/len(cols); y=1-(j+1)/(len(ns)+1); positions[n['id']]=(x,y)
+                    ax.add_patch(FancyBboxPatch((x-bw/2,y-bh/2),bw,bh,boxstyle='round,pad=0.008',facecolor='#E8F0F5' if n.get('role')!='innovation' else '#F7E5D2',edgecolor=PALETTE[0],lw=.8)); ax.text(x,y,n['label'],ha='center',va='center',fontsize=7,wrap=True)
+            for a,b in s['edges']:
+                require(a in ids and b in ids and a!=b,'Invalid edge'); x,y=positions[a]; X,Y=positions[b]; require(X>x,'Template supports forward edges only; use custom SVG for feedback loops'); ax.add_patch(FancyArrowPatch((x+bw/2,y),(X-bw/2,Y),arrowstyle='-|>',mutation_scale=8,lw=.8,color='#555555'))
+            fig.canvas.draw(); renderer=fig.canvas.get_renderer(); require(all(t.get_window_extent(renderer).width<=bw*ax.get_window_extent(renderer).width for t in ax.texts),'Node label too long; insert line breaks or widen figure')
+            export(fig,out,int(s.get('dpi',600)))
+        finally: plt.close(fig)
+        logs=out/'qa-logs'; logs.mkdir(exist_ok=True)
+        checks={'svg':upstream('audit_svg_schematic.py',[out/'figure.svg','--json'],logs),'local_font':local_pdf(out/'figure.pdf'),'upstream_font':upstream('audit_pdf_text.py',[out/'figure.pdf','--json'],logs),'upstream_collision':upstream('audit_figure_collisions.py',[out/'figure.pdf','--strict','--json'],logs)}
+        result={'status':qa_status(checks),'upstream_svg':checks['svg'],'checks':checks,'pdf_sha256':digest(out/'figure.pdf'),'human_review_required':True}
+        write_json(out/'qa.json',result); return result
 
 
 def main():
