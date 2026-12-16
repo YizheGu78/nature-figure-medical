@@ -1,0 +1,4 @@
+Nature Figure Medical is an independently developed companion to nature-skills.
+Original upstream project: https://github.com/Yuan1z0825/nature-skills
+Pinned revision: 2d9b0f4665526241009ac582f420a83b4f136aa0
+Upstream files, installed separately via scripts/bootstrap.py, are unmodified and retain their original Apache-2.0 license and attribution. New project code is provided under Apache-2.0. No affiliation with Nature or Springer Nature is implied.
