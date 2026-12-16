@@ -1,0 +1,1 @@
+{"claim":"Illustrative medical AI pipeline, not evidence", "size_mm":[183,90],"nodes":[{"id":"img","label":"Image input","column":0},{"id":"enc","label":"Encoder","column":1},{"id":"fusion","label":"Feature fusion","column":2,"role":"innovation"},{"id":"out","label":"Prediction","column":3}],"edges":[["img","enc"],["enc","fusion"],["fusion","out"]]}
