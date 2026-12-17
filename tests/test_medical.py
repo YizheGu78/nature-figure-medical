@@ -9,7 +9,7 @@ class TestMedical(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td); p=root/'a.png'; Image.new('RGB',(100,80),'red').save(p); (root/'b.png').write_bytes(p.read_bytes())
             report=m.inventory(root,root/'out'); self.assertEqual(report['images'],2)
-            inv=json.loads((root/'out/inventory.json').read_text()); self.assertEqual(inv['duplicate_candidates'][0]['kind'],'exact')
+            inv=json.loads((root/'out/inventory.json').read_text(encoding='utf-8')); self.assertEqual(inv['duplicate_candidates'][0]['kind'],'exact')
             a,hit=m.image_array(p,[0,0,40,30],root/'cache'); self.assertFalse(hit); self.assertEqual(a.shape,(30,40,3))
             _,hit=m.image_array(p,[0,0,40,30],root/'cache'); self.assertTrue(hit)
             with self.assertRaises(ValueError): m.image_array(p,[0,0,200,30],root/'cache')

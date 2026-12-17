@@ -1,10 +1,11 @@
 """Local, deterministic biomedical figure composition and audit dispatcher."""
 from __future__ import annotations
-import argparse, csv, hashlib, json, math, os, re, subprocess, sys
+import argparse, ast, csv, hashlib, json, math, os, re, subprocess, sys
 from pathlib import Path
 from collections import defaultdict
 from contextlib import contextmanager
 from preview import save_preview
+from bioinformatics import TYPES as BIO_TYPES, draw_panel as bioinformatics_panel
 import matplotlib as mpl
 mpl.use('Agg')
 import matplotlib.pyplot as plt
@@ -76,7 +77,12 @@ def inventory(folder,out):
 
 
 def rows(path):
-    with path.open(newline='',encoding='utf-8-sig') as f: return list(csv.DictReader(f))
+    with path.open(newline='',encoding='utf-8-sig') as f:
+        reader=csv.DictReader(f); headers=reader.fieldnames
+        require(headers and all(headers) and len(set(headers))==len(headers),'CSV needs unique, nonempty column names')
+        result=list(reader)
+        require(all(None not in row and all(v is not None for v in row.values()) for row in result),'CSV row length differs from header')
+        return result
 
 
 def num(x):
@@ -130,6 +136,10 @@ def plot_panel(ax,p,base,records):
     path=resolve(base,p['source']); record_source(path,records); data=rows(path); require(bool(data),'CSV is empty')
     require(isinstance(p.get('statistics'),dict) and p['statistics'],'Provide statistics/provenance metadata')
     t=p['type']; x=p.get('x','x'); y=p.get('y','y')
+    if t in BIO_TYPES:
+        details=bioinformatics_panel(ax,p,data)
+        records[-1].update({'panel':p['id'],'type':t,'details':details})
+        return details
     if t in {'bar','dot'}:
         labels=[r[x] for r in data]; vals=[num(r[y]) for r in data]; require(len(set(labels))==len(labels),'Duplicate category in bar/dot; aggregate externally with documented statistics')
         pos=np.arange(len(vals)); colors=[PALETTE[0] if v!=p.get('highlight') else PALETTE[1] for v in labels]
@@ -164,13 +174,14 @@ def upstream(name,args,logs):
     if not script.exists(): return {'status':'BLOCKED','reason':'Run scripts/bootstrap.py'}
     try:
         runner=ROOT/'scripts'/'audit_svg_compat.py' if name=='audit_svg_schematic.py' else script
-        p=subprocess.run([sys.executable,str(runner),*map(str,args)],capture_output=True,text=True,timeout=120)
+        child_env={**os.environ,'PYTHONUTF8':'1'}
+        p=subprocess.run([sys.executable,'-X','utf8',str(runner),*map(str,args)],capture_output=True,text=True,encoding='utf-8',timeout=120,env=child_env)
         (logs/(name+'.log')).write_text(p.stdout+'\n'+p.stderr,encoding='utf-8'); return {'status':{0:'PASS',1:'FAIL',2:'BLOCKED'}.get(p.returncode,'BLOCKED'),'exit':p.returncode,'log':str(logs/(name+'.log'))}
     except (OSError,subprocess.TimeoutExpired) as e: return {'status':'BLOCKED','reason':str(e)}
 
 
 def local_pdf(pdf):
-    import fitz
+    import pymupdf as fitz
     bad=[]
     with fitz.open(pdf) as doc:
         for page in doc:
@@ -209,7 +220,7 @@ def qa_run(out):
 def audit_alignment(pdf,alignment):
     try:
         require(alignment is not None,'No current rendered alignment report')
-        ar=json.loads(alignment.read_text())
+        ar=json.loads(alignment.read_text(encoding='utf-8'))
         require(isinstance(ar,dict) and ar.get('pdf_sha256')==digest(pdf),'Alignment report does not match current PDF')
         require(isinstance(ar.get('layout'),dict),'No measured alignment layout')
         require((VENDOR/'audit_panel_alignment.py').is_file(),'Run scripts/bootstrap.py')
@@ -219,7 +230,7 @@ def audit_alignment(pdf,alignment):
         state={0:'PASS',1:'FAIL',2:'BLOCKED'}[exit_code(report,strict=True)]
         if report.get('verdict')=='NOT APPLICABLE': state='NOT_APPLICABLE'
         if state in {'PASS','NOT_APPLICABLE'}:
-            import fitz
+            import pymupdf as fitz
             with fitz.open(pdf) as doc:
                 require(len(doc)==1,'Expected a single-page figure PDF')
                 size=ar['layout']['figure']
@@ -244,20 +255,100 @@ def export(fig,out,dpi):
     save_preview(fig,out/'preview.png')
 
 
+def source_audit_bundle(source,out):
+    """Inspection snapshot of executed custom code and its real exporter modules.
+
+    Source preflight must see the delegated font/export implementation rather
+    than declaring missing settings just because the user script calls a helper.
+    This snapshot is never executed; originals and their hashes remain intact.
+    """
+    # Preview generation is navigation-only, not a submission raster export.
+    # Its module hash is retained separately; export() verifies the actual
+    # submission PNG/TIFF DPI and pixel dimensions regardless of source lint.
+    paths=list(dict.fromkeys([source,ROOT/'scripts'/'medical.py']))
+    parts=['"""Static inspection snapshot only; not an executable entry point."""\nfrom __future__ import annotations\n']
+    hashes={}
+    for path in paths:
+        content=path.read_text(encoding='utf-8'); tree=ast.parse(content)
+        lines=content.splitlines(keepends=True)
+        for node in tree.body:
+            if isinstance(node,ast.ImportFrom) and node.module=='__future__':
+                for i in range(node.lineno-1,node.end_lineno): lines[i]='\n'
+        parts.append('\n# Source: '+str(path)+'\n'+''.join(lines)+'\n')
+        hashes[str(path)]=digest(path)
+    bundle=out/'source-audit.py'; bundle.write_text(''.join(parts),encoding='utf-8')
+    return bundle,hashes
+
+
+def export_custom(fig, *, axes, panel_ids, source, out, provenance, dpi=600, exemptions=None):
+    """Export and audit a prompt-authored figure with measured layout and sources.
+
+    The caller supplies real input files and scientific metadata, not a stored
+    QA verdict. This helper adds panel letters; do not add duplicate letters.
+    The figure is closed after export, including on failure.
+    """
+    out=Path(out); source=Path(source).resolve(); axes=list(axes); panel_ids=list(panel_ids)
+    with qa_run(out):
+        try:
+            require(source.is_file(),'Custom figure source script is required')
+            require(isinstance(provenance,dict) and provenance.get('claim') and provenance.get('journal')
+                    and provenance.get('statistics'),'Custom figure needs claim, journal and statistics/provenance metadata')
+            paths=provenance.get('sources')
+            require(isinstance(paths,list) and paths,'Custom figure must list its input source files')
+            inputs=[]
+            for path in paths:
+                path=Path(path).resolve(); require(path.is_file(),f'Missing custom source: {path}')
+                inputs.append({'path':str(path),'sha256':digest(path)})
+            require(axes and len(axes)==len(panel_ids) and len(set(panel_ids))==len(panel_ids),
+                    'Custom axes and unique panel_ids must match')
+            require(all(re.fullmatch('[a-z]+',ident) for ident in panel_ids),'Panel ids must be lowercase letters')
+            for ax,ident in zip(axes,panel_ids):
+                require(ax.figure is fig,'All custom axes must belong to the supplied figure')
+                ax.set_gid(ident)
+                ax.text(0,1,ident,transform=ax.transAxes+ScaledTranslation(-9/72,5/72,fig.dpi_scale_trans),
+                        fontsize=8,fontweight='bold',ha='left',va='bottom')
+            fig.canvas.draw(); alignment=out/'alignment.json'
+            if (VENDOR/'audit_panel_alignment.py').is_file():
+                sys.path.insert(0,str(VENDOR))
+                from audit_panel_alignment import matplotlib_layout_manifest
+                report={'layout':matplotlib_layout_manifest(fig,axes=axes,panel_ids=panel_ids,exemptions=exemptions or [])}
+            else: report={'status':'BLOCKED','reason':'Install pinned upstream alignment auditor'}
+            export(fig,out,int(dpi)); report['pdf_sha256']=digest(out/'figure.pdf'); write_json(alignment,report)
+            saved={**provenance,'sources':inputs,'mode':'prompt-authored custom Python',
+                   'source_script':str(source),'source_sha256':digest(source)}
+            write_json(out/'provenance.json',saved)
+            bundle,hashes=source_audit_bundle(source,out)
+            result=audit(out/'figure.pdf',bundle,alignment,out)
+            result['custom_source_sha256']=digest(source); result['audited_source_files']=hashes
+            result['renderer_modules']={name:digest(ROOT/'scripts'/name) for name in ['medical.py','bioinformatics.py','preview.py']}
+            write_json(out/'qa.json',result)
+            return result
+        finally:
+            plt.close(fig)
+
+
 def render(spec_path,out):
     with qa_run(out):
         spec=json.loads(spec_path.read_text(encoding='utf-8')); base=spec_path.parent
         require(spec.get('claim') and spec.get('journal'),'Claim and target journal/profile required'); panels=spec['panels']; require(len(panels)>0,'Empty figure')
         width,height=map(num,spec.get('size_mm',[183,130])); require(width>0 and height>0,'Invalid size'); dpi=int(spec.get('dpi',600)); require(dpi>=300,'DPI must be >=300')
         nr,nc=map(int,spec['grid']); require(nr>0 and nc>0,'Invalid grid'); used=set(); ids=set(); records=[]; sources=[]; notes=[]; axes=[]
-        fig=plt.figure(figsize=(width/25.4,height/25.4)); gs=fig.add_gridspec(nr,nc,left=.11,right=.89,top=.9,bottom=.12,wspace=spec.get('wspace',.55),hspace=spec.get('hspace',.6))
+        has_bio=any(p.get('type') in BIO_TYPES for p in panels)
+        margins={'left':.20 if has_bio else .11,'right':.78 if has_bio else .89,
+                 'top':.88 if has_bio else .9,'bottom':(.30 if any(p.get('type')=='upset' for p in panels) else .18) if has_bio else .12,
+                 **spec.get('margins',{})}
+        require(0<=margins['left']<margins['right']<=1 and 0<=margins['bottom']<margins['top']<=1,'Invalid figure margins')
+        fig=plt.figure(figsize=(width/25.4,height/25.4)); gs=fig.add_gridspec(nr,nc,**margins,wspace=spec.get('wspace',.55),hspace=spec.get('hspace',.6))
+        if spec.get('figure_note'): fig.text(.5,.975,spec['figure_note'],ha='center',va='top',fontsize=6)
         try:
             for p in panels:
                 ident=p['id']; require(re.fullmatch('[a-z]+',ident) and ident not in ids,'Unique lowercase panel id required'); ids.add(ident); require(p.get('role'),'Panel evidence role required')
                 r,c,rs,cs=map(int,p['cell']); require(0<=r<nr and 0<=c<nc and rs>0 and cs>0 and r+rs<=nr and c+cs<=nc,'Invalid cell'); cells={(i,j) for i in range(r,r+rs) for j in range(c,c+cs)}; require(not used&cells,'Overlapping grid cells'); used|=cells
                 ax=fig.add_subplot(gs[r:r+rs,c:c+cs]); ax.set_gid(ident); axes.append(ax)
                 if p['type']=='image_grid': image_panel(ax,p,base,out/'.medfig-cache',records,notes)
-                else: plot_panel(ax,p,base,sources)
+                else:
+                    details=plot_panel(ax,p,base,sources)
+                    if details: notes.extend(f"{ident}: {warning}" for warning in details.get('warnings',[]))
                 ax.text(0,1,ident,transform=ax.transAxes+ScaledTranslation(-9/72,5/72,fig.dpi_scale_trans),fontsize=8,fontweight='bold',ha='left',va='bottom')
             fig.canvas.draw(); alignment=out/'alignment.json'
             alignment.unlink(missing_ok=True)
@@ -268,7 +359,7 @@ def render(spec_path,out):
                     require_matplotlib_panel_alignment(fig,axes=axes,panel_ids=[a.get_gid() for a in axes],json_out=alignment,tolerance_pt=1.5,gutter_tolerance_pt=1.5,require_panel_labels=True,strict=True,exemptions=spec.get('alignment_exemptions',[]))
                 except PanelAlignmentError:
                     notes.append('Alignment failed; draft only')
-                report=json.loads(alignment.read_text())
+                report=json.loads(alignment.read_text(encoding='utf-8'))
                 if 'layout' not in report:
                     report['layout']=matplotlib_layout_manifest(fig,axes=axes,panel_ids=[a.get_gid() for a in axes],exemptions=spec.get('alignment_exemptions',[]))
             else: report={'status':'BLOCKED','reason':'Install pinned upstream alignment auditor'}
@@ -276,12 +367,14 @@ def render(spec_path,out):
             report['pdf_sha256']=digest(out/'figure.pdf'); write_json(alignment,report)
         finally: plt.close(fig)
         dups=duplicates(records); write_json(out/'provenance.json',{'spec_sha256':digest(spec_path),'images':records,'quantitative_sources':sources,'duplicate_candidates':dups,'notes':notes,'claim':spec['claim'],'journal':spec['journal'],'panel_roles':{p['id']:p['role'] for p in panels},'statistics':{p['id']:p.get('statistics') for p in panels if p['type']!='image_grid'}})
-        q=audit(out/'figure.pdf',Path(__file__),alignment,out); q['spec_sha256']=digest(spec_path); write_json(out/'qa.json',q); return {'status':q['status'],'output':str(out),'warnings':len(notes)+len(dups),'cache_hits':sum(x['cache_hit'] for x in records),'human_review_required':True}
+        q=audit(out/'figure.pdf',Path(__file__),alignment,out); q['spec_sha256']=digest(spec_path)
+        q['renderer_modules']={name:digest(ROOT/'scripts'/name) for name in ['medical.py','bioinformatics.py','preview.py']}
+        write_json(out/'qa.json',q); return {'status':q['status'],'output':str(out),'warnings':len(notes)+len(dups),'cache_hits':sum(x['cache_hit'] for x in records),'human_review_required':True}
 
 
 def schematic(spec_path,out):
     with qa_run(out):
-        s=json.loads(spec_path.read_text()); out.mkdir(parents=True,exist_ok=True); nodes=s['nodes']; require(nodes,'No nodes'); require(s.get('claim'),'Claim required'); ids={n['id'] for n in nodes}; require(len(ids)==len(nodes),'Duplicate node ids'); groups=defaultdict(list)
+        s=json.loads(spec_path.read_text(encoding='utf-8')); out.mkdir(parents=True,exist_ok=True); nodes=s['nodes']; require(nodes,'No nodes'); require(s.get('claim'),'Claim required'); ids={n['id'] for n in nodes}; require(len(ids)==len(nodes),'Duplicate node ids'); groups=defaultdict(list)
         for n in nodes: groups[int(n['column'])].append(n)
         cols=sorted(groups); require(cols==list(range(len(cols))),'Use consecutive zero-based columns'); width,height=s.get('size_mm',[183,100]); fig,ax=plt.subplots(figsize=(width/25.4,height/25.4)); ax.set(xlim=(0,1),ylim=(0,1)); ax.axis('off'); positions={}; bw=.68/len(cols); bh=min(.16,.68/max(map(len,groups.values())))
         try:
@@ -302,10 +395,13 @@ def schematic(spec_path,out):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__); sub=parser.add_subparsers(dest='cmd',required=True)
+    sub.add_parser('types',help='List built-in panel types as JSON; no data is read')
     for name in ['inventory','render','schematic']:
         p=sub.add_parser(name); p.add_argument('input',type=Path); p.add_argument('--out',type=Path,required=True)
     p=sub.add_parser('audit'); p.add_argument('--pdf',type=Path,required=True); p.add_argument('--source',type=Path,required=True); p.add_argument('--alignment',type=Path); p.add_argument('--out',type=Path,required=True)
     a=parser.parse_args()
+    if a.cmd=='types':
+        print(json.dumps({'panel_types':['image_grid','bar','dot','line','scatter','heatmap',*BIO_TYPES]},ensure_ascii=False)); return 0
     try:
         result=audit(a.pdf,a.source,a.alignment,a.out) if a.cmd=='audit' else globals()[a.cmd](a.input,a.out)
         print(json.dumps(result,ensure_ascii=False)); return 1 if result.get('status')=='FAIL' else 2 if result.get('status')=='BLOCKED' else 0

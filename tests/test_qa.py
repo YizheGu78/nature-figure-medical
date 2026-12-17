@@ -28,11 +28,11 @@ class TestFailureState(unittest.TestCase):
                     spec.write_text(content)
                     m.write_json(out/'qa.json',{'status':'REVIEW_REQUIRED'})
                     with self.assertRaises(ValueError): call(spec,out)
-                    self.assertEqual(json.loads((out/'qa.json').read_text())['status'],'ERROR')
+                    self.assertEqual(json.loads((out/'qa.json').read_text(encoding='utf-8'))['status'],'ERROR')
                     self.assertEqual(m.plt.get_fignums(),[])
             m.write_json(out/'qa.json',{'status':'REVIEW_REQUIRED'})
             with self.assertRaises(Exception): m.audit(root/'missing.pdf',Path(m.__file__),None,out)
-            self.assertEqual(json.loads((out/'qa.json').read_text())['status'],'ERROR')
+            self.assertEqual(json.loads((out/'qa.json').read_text(encoding='utf-8'))['status'],'ERROR')
 
     def test_low_dpi_is_rejected(self):
         with tempfile.TemporaryDirectory() as td:
@@ -68,7 +68,7 @@ class TestUpstreamQA(unittest.TestCase):
 
     def test_complete_render_and_export(self):
         self.assertEqual(self.result['status'],'REVIEW_REQUIRED')
-        qa=json.loads((self.out/'qa.json').read_text())
+        qa=json.loads((self.out/'qa.json').read_text(encoding='utf-8'))
         self.assertTrue(all(c['status']=='PASS' for c in qa['checks'].values()))
         for suffix in ['png','tiff']:
             with Image.open(self.out/('figure.'+suffix)) as im:
@@ -76,7 +76,7 @@ class TestUpstreamQA(unittest.TestCase):
                 self.assertEqual(im.size,(4322,2125))
         with Image.open(self.out/'preview.png') as im:
             self.assertAlmostEqual(im.info['dpi'][0],140,delta=.1)
-        report=json.loads((self.out/'alignment.json').read_text())
+        report=json.loads((self.out/'alignment.json').read_text(encoding='utf-8'))
         self.assertEqual(report['pdf_sha256'],m.digest(self.out/'figure.pdf'))
         self.assertTrue(report['layout']['panels'])
 
@@ -96,7 +96,7 @@ class TestUpstreamQA(unittest.TestCase):
         self.assertEqual(m.audit_alignment(pdf,report)['status'],'BLOCKED')
 
     def test_alignment_is_recomputed_and_bound_to_pdf(self):
-        original=json.loads((self.out/'alignment.json').read_text()); pdf=self.out/'figure.pdf'
+        original=json.loads((self.out/'alignment.json').read_text(encoding='utf-8')); pdf=self.out/'figure.pdf'
         report=self.root/'changed-alignment.json'
         bad=copy.deepcopy(original); bad['pdf_sha256']='0'*64
         m.write_json(report,bad); self.assertEqual(m.audit_alignment(pdf,report)['status'],'BLOCKED')
@@ -110,14 +110,14 @@ class TestUpstreamQA(unittest.TestCase):
         result=m.schematic(m.ROOT/'examples/schematic.json',self.root/'schematic')
         self.assertEqual(result['status'],'REVIEW_REQUIRED')
         self.assertTrue(all(c['status']=='PASS' for c in result['checks'].values()))
-        self.assertNotIn('<!DOCTYPE',(self.root/'schematic/figure.svg').read_text())
+        self.assertNotIn('<!DOCTYPE',(self.root/'schematic/figure.svg').read_text(encoding='utf-8'))
 
     def test_svg_adapter_preserves_dtd_rejection(self):
         svg=self.root/'untrusted.svg'; svg.write_text('<!DOCTYPE svg [<!ENTITY x "test">]><svg/>')
         logs=self.root/'svg-logs'; logs.mkdir()
         result=m.upstream('audit_svg_schematic.py',[svg,'--json'],logs)
         self.assertEqual(result['status'],'BLOCKED')
-        self.assertIn('DTD or entity',Path(result['log']).read_text())
+        self.assertIn('DTD or entity',Path(result['log']).read_text(encoding='utf-8'))
 
 
 if __name__=='__main__': unittest.main()
